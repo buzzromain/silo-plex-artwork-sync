@@ -252,8 +252,38 @@
             "key": "conflict_policy",
             "label": "Conflict policy",
             "description": "Used only when both directions are on and both changed the same artwork: prefer_plex (default), prefer_silo, or skip. Unknown values fall back to prefer_plex. Any change to this value asks for a new reviewed preview.",
-            "control": "ADMIN_FORM_CONTROL_TEXT",
-            "default_value": "prefer_plex"
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "default_value": "prefer_plex",
+            "options": [
+              {
+                "value": "prefer_plex",
+                "label": "Prefer Plex",
+                "description": "Keep the Plex image when both sides changed."
+              },
+              {
+                "value": "prefer_silo",
+                "label": "Prefer Silo",
+                "description": "Write the Silo image to Plex when both sides changed."
+              },
+              {
+                "value": "skip",
+                "label": "Skip conflicts",
+                "description": "Leave both sides unchanged and report a conflict."
+              }
+            ],
+            "show_when": [
+              {
+                "field": "sync_from_plex",
+                "equals": ["true"]
+              },
+              {
+                "field": "sync_to_plex",
+                "equals": ["true"]
+              }
+            ],
+            "validation": {
+              "pattern": "^(prefer_plex|prefer_silo|skip)$"
+            }
           }
         ]
       }

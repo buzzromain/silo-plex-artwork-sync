@@ -399,3 +399,53 @@ func TestManifestHasPlexWriteSettings(t *testing.T) {
 		t.Fatalf("manifest schema = %+v", m.Schema)
 	}
 }
+
+func TestConflictPolicyIsASelect(t *testing.T) {
+	type option struct {
+		Value string `json:"value"`
+		Label string `json:"label"`
+	}
+	type condition struct {
+		Field  string   `json:"field"`
+		Equals []string `json:"equals"`
+	}
+	type field struct {
+		Key      string      `json:"key"`
+		Control  string      `json:"control"`
+		Options  []option    `json:"options"`
+		ShowWhen []condition `json:"show_when"`
+	}
+	var m struct {
+		Schema []struct {
+			AdminForm struct {
+				Fields []field `json:"fields"`
+			} `json:"admin_form"`
+		} `json:"global_config_schema"`
+	}
+	if err := json.Unmarshal(manifestJSON, &m); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Schema) == 0 {
+		t.Fatal("manifest has no config schema")
+	}
+	var found *field
+	for i := range m.Schema[0].AdminForm.Fields {
+		if m.Schema[0].AdminForm.Fields[i].Key == "conflict_policy" {
+			found = &m.Schema[0].AdminForm.Fields[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatal("conflict_policy field is missing")
+	}
+	if found.Control != "ADMIN_FORM_CONTROL_SELECT" {
+		t.Fatalf("control = %q", found.Control)
+	}
+	if len(found.Options) != 3 {
+		t.Fatalf("options = %+v", found.Options)
+	}
+	if len(found.ShowWhen) != 2 || found.ShowWhen[0].Field != "sync_from_plex" ||
+		found.ShowWhen[1].Field != "sync_to_plex" {
+		t.Fatalf("show_when = %+v", found.ShowWhen)
+	}
+}
