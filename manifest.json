@@ -271,16 +271,6 @@
                 "description": "Leave both sides unchanged and report a conflict."
               }
             ],
-            "show_when": [
-              {
-                "field": "sync_from_plex",
-                "equals": ["true"]
-              },
-              {
-                "field": "sync_to_plex",
-                "equals": ["true"]
-              }
-            ],
             "validation": {
               "pattern": "^(prefer_plex|prefer_silo|skip)$"
             }

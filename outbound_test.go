@@ -444,8 +444,7 @@ func TestConflictPolicyIsASelect(t *testing.T) {
 	if len(found.Options) != 3 {
 		t.Fatalf("options = %+v", found.Options)
 	}
-	if len(found.ShowWhen) != 2 || found.ShowWhen[0].Field != "sync_from_plex" ||
-		found.ShowWhen[1].Field != "sync_to_plex" {
-		t.Fatalf("show_when = %+v", found.ShowWhen)
+	if len(found.ShowWhen) != 0 {
+		t.Fatalf("conflict_policy should always be visible, show_when = %+v", found.ShowWhen)
 	}
 }
