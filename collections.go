@@ -94,6 +94,36 @@ func (c collSpec) sectionIDs() []string {
 	return ids
 }
 
+// recID is the Silo collection id for display, empty when none exists.
+func recID(rec *collectionRecord) string {
+	if rec == nil {
+		return ""
+	}
+	return rec.SiloID
+}
+
+// reorderNeeded reports whether Plex's order differs from the order last sent
+// to Silo, for titles already in the collection.
+func reorderNeeded(desired []string, rec *collectionRecord) bool {
+	if rec == nil || len(desired) < 2 {
+		return false
+	}
+	if len(rec.Order) == 0 {
+		return true // members exist but Plex's order was never sent
+	}
+	have := make(map[string]bool, len(rec.Order))
+	for _, id := range rec.Order {
+		have[id] = true
+	}
+	current := make([]string, 0, len(desired))
+	for _, id := range desired {
+		if have[id] {
+			current = append(current, id)
+		}
+	}
+	return !slices.Equal(current, rec.Order)
+}
+
 // loadExistingCollections reads Silo's collections, so the run can tell when
 // one it created was deleted in Silo and adopt one it created but never got
 // to record.
@@ -122,6 +152,7 @@ func (s *syncer) loadExistingCollections(ctx context.Context) error {
 func (s *syncer) syncCollections(ctx context.Context, wanted []plexSection) error {
 	if err := s.loadExistingCollections(ctx); err != nil {
 		s.addError("read Silo collections: %v", err)
+		s.record(Change{ArtworkType: "collection", Status: ChangeError, Action: "skip", Limitation: err.Error()})
 		return nil // without the list, creating could duplicate
 	}
 
@@ -143,6 +174,8 @@ func (s *syncer) syncCollections(ctx context.Context, wanted []plexSection) erro
 		s.progress.add(1)
 		if err != nil {
 			s.addError("collections in %q: %v", sec.Title, err)
+			s.record(Change{Library: sec.Title, ArtworkType: "collection", Status: ChangeError,
+				Action: "skip", Limitation: err.Error()})
 			failedType[sec.Type] = true
 			continue // nothing in this library is deleted this run
 		}
@@ -301,6 +334,10 @@ func (s *syncer) removeOtherModeRecords(ctx context.Context, synced map[string]b
 			s.mu.Lock()
 			s.summary.CollectionsDeleted++
 			s.mu.Unlock()
+			s.record(Change{Media: collectionTitle(rec, key), ArtworkType: "collection",
+				Status: ChangeWouldReplace, Action: "delete",
+				Reason:   "collection was made under the other collection mode, which is no longer in use",
+				SiloItem: rec.SiloID})
 			continue
 		}
 		if s.stillExists(rec) {
@@ -311,6 +348,10 @@ func (s *syncer) removeOtherModeRecords(ctx context.Context, synced map[string]b
 			s.mu.Lock()
 			s.summary.CollectionsDeleted++
 			s.mu.Unlock()
+			s.record(Change{Media: collectionTitle(rec, key), ArtworkType: "collection",
+				Status: ChangeWouldReplace, Action: "delete",
+				Reason:   "collection was made under the other collection mode, which is no longer in use",
+				SiloItem: rec.SiloID})
 		}
 		s.state.setCollection(key, nil)
 	}
@@ -372,6 +413,8 @@ func (s *syncer) syncCollection(ctx context.Context, spec collSpec) error {
 	if len(desired) == 0 {
 		// Nothing in Silo to put in it yet; a collection needs a library, so
 		// leave any existing Silo collection as is.
+		s.record(Change{Media: spec.title, Library: spec.parts[0].sec.Title, ArtworkType: "collection",
+			Status: ChangeNoMatch, Action: "skip", Reason: "none of the collection's titles are in Silo yet"})
 		return nil
 	}
 	if fallback {
@@ -419,6 +462,28 @@ func (s *syncer) syncCollection(ctx context.Context, spec collSpec) error {
 	added, removed := diffMembers(desired, recMembers(rec))
 	if adopted {
 		added, removed = desired, nil
+	}
+
+	status, action, reason := ChangeUnchanged, "keep", "collection already matches Plex"
+	if rec == nil {
+		status, action, reason = ChangeWouldUpload, "create", "collection does not exist in Silo yet"
+	} else if posterChanged || adopted || len(added)+len(removed) > 0 || reorderNeeded(desired, rec) {
+		status, action, reason = ChangeWouldReplace, "update", "collection membership, order or poster changed"
+		if adopted && !posterChanged && len(added)+len(removed) == 0 {
+			reason = "an existing Silo collection with this name is adopted and tracked"
+		}
+	}
+	s.record(Change{Media: spec.title, Library: spec.parts[0].sec.Title, ArtworkType: "collection",
+		Status: status, Action: action, Reason: reason, SiloItem: recID(rec), After: winner.Thumb})
+	if artChanged {
+		st, act := ChangeWouldUpload, "upload"
+		before := ""
+		if rec != nil && rec.Art != "" {
+			st, act, before = ChangeWouldReplace, "replace", rec.Art
+		}
+		s.record(Change{Media: spec.title, Library: spec.parts[0].sec.Title, ArtworkType: "collection_backdrop",
+			Status: st, Action: act, Reason: "collection backdrop changed in Plex",
+			SiloItem: recID(rec), Before: before, After: winner.Art})
 	}
 
 	if s.cfg.DryRun {
@@ -623,21 +688,36 @@ func (s *syncer) deleteRemovedCollections(ctx context.Context, synced, present m
 		}
 		rec := s.state.collection(key)
 		if !s.stillExists(rec) {
-			s.state.setCollection(key, nil) // already gone from Silo
+			if !s.cfg.DryRun {
+				s.state.setCollection(key, nil) // already gone from Silo
+			}
 			continue
 		}
 		if s.cfg.DryRun {
 			s.log("dry run: would delete collection", "key", key)
 			s.summary.CollectionsDeleted++
+			s.record(Change{Media: collectionTitle(rec, key), ArtworkType: "collection",
+				Status: ChangeWouldReplace, Action: "delete", Reason: "collection no longer exists in Plex",
+				SiloItem: rec.SiloID, Conflict: "Silo keeps a collection Plex removed"})
 			continue
 		}
 		if err := s.silo.DeleteCollection(ctx, rec.SiloID); err != nil {
 			s.addError("delete collection %q: %v", key, err)
 			continue
 		}
+		s.record(Change{Media: collectionTitle(rec, key), ArtworkType: "collection",
+			Status: ChangeWouldReplace, Action: "delete", Reason: "collection no longer exists in Plex",
+			SiloItem: rec.SiloID})
 		s.state.setCollection(key, nil)
 		s.summary.CollectionsDeleted++
 	}
+}
+
+func collectionTitle(rec *collectionRecord, key string) string {
+	if rec != nil && rec.Title != "" {
+		return rec.Title
+	}
+	return key
 }
 
 // recordTouches reports whether a collection record draws on any of the given

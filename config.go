@@ -23,6 +23,9 @@ type Config struct {
 	SyncCollections bool
 	DeleteRemoved   bool
 	DryRun          bool
+	NoPlexToSilo    bool // "Sync Plex → Silo" off; the zero value keeps the original direction
+	SyncToPlex      bool // Silo -> Plex
+	ConflictPolicy  string
 
 	// Artwork types. Only posters are on by default, as in 0.5.0; a saved
 	// 0.5.0 config has none of these keys, so it keeps exactly that.
@@ -32,6 +35,40 @@ type Config struct {
 	SyncSeasonPosters       bool
 	SyncCollectionBackdrops bool
 }
+
+const (
+	conflictPreferPlex = "prefer_plex"
+	conflictPreferSilo = "prefer_silo"
+	conflictSkip       = "skip"
+)
+
+func normalizeConflictPolicy(p string) string {
+	switch p {
+	case conflictPreferSilo, conflictSkip:
+		return p
+	}
+	return conflictPreferPlex
+}
+
+// Direction is the sync direction the switches describe.
+func (c Config) Direction() string {
+	from := !c.NoPlexToSilo
+	switch {
+	case from && c.SyncToPlex:
+		return directionBoth
+	case c.SyncToPlex:
+		return directionSiloToPlex
+	case from:
+		return directionPlexToSilo
+	}
+	return ""
+}
+
+// WritesToPlex reports whether a run may push artwork into Plex.
+func (c Config) WritesToPlex() bool { return c.SyncToPlex }
+
+// ReadsPlexForSilo reports whether Plex artwork is still pushed into Silo.
+func (c Config) ReadsPlexForSilo() bool { return !c.NoPlexToSilo }
 
 // wantsItemExtras reports whether any per-item artwork beyond posters is on.
 func (c Config) wantsItemExtras() bool {
@@ -92,6 +129,19 @@ func parseConfig(entries []*pluginv1.ConfigEntry) Config {
 	if b, ok := values["dry_run"].(bool); ok {
 		cfg.DryRun = b
 	}
+	legacyToPlex, hasLegacy := values["write_to_plex"].(bool)
+	legacyBoth, _ := values["bidirectional"].(bool)
+	if b, ok := values["sync_from_plex"].(bool); ok {
+		cfg.NoPlexToSilo = !b
+	} else if hasLegacy {
+		cfg.NoPlexToSilo = legacyToPlex && !legacyBoth
+	}
+	if b, ok := values["sync_to_plex"].(bool); ok {
+		cfg.SyncToPlex = b
+	} else if hasLegacy {
+		cfg.SyncToPlex = legacyToPlex
+	}
+	cfg.ConflictPolicy = normalizeConflictPolicy(str(values["conflict_policy"]))
 	if b, ok := values["sync_posters"].(bool); ok {
 		cfg.NoPosters = !b
 	}

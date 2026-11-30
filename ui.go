@@ -232,11 +232,21 @@ func thousands(v any) string {
 	return sign + digits
 }
 
-var statusPage = template.Must(template.New("status").Funcs(template.FuncMap{"num": thousands, "when": localTime, "took": took, "pct": pct}).Parse(pageHead + `
+var statusPage = template.Must(template.New("status").Funcs(template.FuncMap{
+	"num":         thousands,
+	"when":        localTime,
+	"took":        took,
+	"pct":         pct,
+	"statusLabel": func(s ChangeStatus) string { return s.Label() },
+	"statusClass": func(s ChangeStatus) string { return s.class() },
+	"typeLabel":   artworkTypeLabel,
+	"dirLabel":    directionLabel,
+	"detail":      changeDetail,
+}).Parse(pageHead + `
 <a class="crumb" href="/admin/plugins/community.kometa-sync">&#8592; Plugin settings</a>
 <div class="head">
   <div><h1>Plex Artwork Sync</h1><p class="sub">Keeps Silo's movie and series posters and collections matching Plex.</p></div>
-  {{if .Running}}<span class="badge busy"><span class="dot"></span>{{if eq .Mode "revert"}}Reverting{{else if eq .Mode "reset"}}Resetting collections{{else}}Syncing{{end}}</span>
+  {{if .Running}}<span class="badge busy"><span class="dot"></span>{{if eq .Mode "revert"}}Reverting{{else if eq .Mode "revert-plex"}}Restoring Plex artwork{{else if eq .Mode "reset"}}Resetting collections{{else if eq .Mode "preview"}}Previewing{{else}}Syncing{{end}}</span>
   {{else if .Due}}<span style="display:inline-flex;gap:.5rem;align-items:center"><span class="badge warn"><span class="dot"></span>Sync at&nbsp;{{when .Due}}</span>
     <form method="post" action="cancel" style="margin:0"><input type="hidden" name="token" value="{{.FormToken}}"><button class="btn btn-outline btn-sm" type="submit">Skip</button></form></span>
   {{else if .ConfigError}}<span class="badge bad"><span class="dot"></span>Not configured</span>
@@ -258,6 +268,97 @@ var statusPage = template.Must(template.New("status").Funcs(template.FuncMap{"nu
     </form>
   </div>
 </section>{{end}}{{end}}
+
+<section class="card" id="preview">
+  <div class="cardhead">
+    <div>
+      <h2>Preview changes <span class="badge"><span class="dot"></span>{{.DirectionLabel}}{{if .ConflictPolicyLabel}} · {{.ConflictPolicyLabel}}{{end}}</span></h2>
+      <p class="desc">Runs the same discovery, matching and conflict decisions as a real sync, without writing. The plan is stored separately from the sync state used for change detection.</p>
+    </div>
+    <div class="row">
+      <form method="post" action="preview" style="margin:0">
+        <input type="hidden" name="token" value="{{.FormToken}}">
+        <button class="btn btn-outline btn-sm" type="submit"{{if .Running}} disabled{{end}}>Preview changes</button>
+      </form>
+      <form method="post" action="run" style="margin:0">
+        <input type="hidden" name="token" value="{{.FormToken}}">
+        <button class="btn btn-primary btn-sm" type="submit"{{if .Running}} disabled{{end}}>{{if .GlobalDryRun}}Run sync (dry run){{else}}Run sync{{end}}</button>
+      </form>
+    </div>
+  </div>
+  {{if .NoDirection}}<div class="callout"><strong>No sync direction is enabled.</strong> Turn on <strong>Sync Plex → Silo</strong>, <strong>Sync Silo → Plex</strong>, or both in the plugin settings.</div>{{end}}
+  {{if .PlexWrites}}{{if .PlexLocked}}
+  <div class="callout"><strong>Plex writes are locked.</strong> Review a preview of this exact scope, then confirm to allow real runs to write artwork into Plex.{{if .PlexPending}} This preview plans {{num .PlexPending}} Plex write{{if ne .PlexPending 1}}s{{end}}.{{end}}</div>
+  {{if .PlexPreviewReady}}<form method="post" action="approve-plex">
+    <input type="hidden" name="token" value="{{.FormToken}}">
+    <label class="opt"><input type="checkbox" name="confirm" required><span>I reviewed the preview and allow Plex artwork writes for this scope</span></label>
+    <button class="btn btn-primary btn-sm" type="submit"{{if .Running}} disabled{{end}}>Confirm Plex writes</button>
+  </form>{{else}}<p class="meta">Run <strong>Preview changes</strong> first to unlock the confirmation.</p>{{end}}
+  {{else}}<p class="meta">Plex writes are approved for this scope.</p>{{end}}{{end}}
+  {{if .ConfigError}}<p class="empty">Fill in the plugin settings before previewing.</p>{{end}}
+  {{if .PreviewError}}<div class="callout bad">Couldn't read the saved preview: {{.PreviewError}}</div>{{end}}
+  {{with .Preview}}
+  <p class="desc">{{when .Meta.StartedAt}}{{if .Meta.FinishedAt}} · took {{took .Meta.StartedAt .Meta.FinishedAt}}{{end}}{{if .Meta.Trigger}} · {{.Meta.Trigger}}{{end}}{{if .Meta.DryRun}} · <strong>Dry run — No changes applied</strong>{{end}}</p>
+  {{if .Truncated}}<div class="callout">The preview is capped at 10,000 changes. The rest were planned but are not listed.</div>{{end}}
+  <div class="stats">
+    <div class="stat"><div class="n">{{num .Total}}</div><div class="l">Matching changes</div></div>
+    <div class="stat"><div class="n">{{num .WouldWrite}}</div><div class="l">Would write</div></div>
+    <div class="stat"><div class="n">{{num .Conflicts}}</div><div class="l">Conflicts</div></div>
+    <div class="stat"><div class="n">{{num .Unchanged}}</div><div class="l">Unchanged</div></div>
+    <div class="stat{{if .Errors}} bad{{end}}"><div class="n">{{num .Errors}}</div><div class="l">Errors</div></div>
+    {{with .Meta.Summary}}{{if .PostersToPlex}}<div class="stat"><div class="n">{{num .PostersToPlex}}</div><div class="l">Posters to Plex</div></div>{{end}}
+    {{if .BackdropsToPlex}}<div class="stat"><div class="n">{{num .BackdropsToPlex}}</div><div class="l">Backdrops to Plex</div></div>{{end}}
+    {{if .LogosToPlex}}<div class="stat"><div class="n">{{num .LogosToPlex}}</div><div class="l">Logos to Plex</div></div>{{end}}
+    {{if .SeasonPostersToPlex}}<div class="stat"><div class="n">{{num .SeasonPostersToPlex}}</div><div class="l">Season posters to Plex</div></div>{{end}}{{end}}
+  </div>
+  {{with .Meta.Summary}}{{if .Note}}<div class="callout">{{.Note}}</div>{{end}}
+  {{if .ErrorCount}}<div class="callout bad"><strong>{{num .ErrorCount}} run error{{if ne .ErrorCount 1}}s{{end}}</strong>
+    {{if .Errors}}<ul class="errors">{{range .Errors}}<li>{{.}}</li>{{end}}</ul>{{end}}</div>{{end}}{{end}}
+  {{$f := .Filter}}
+  <form method="get" action="status" class="row" style="margin:1rem 0 .25rem">
+    <select name="p_dir" aria-label="Direction">
+      <option value="">All directions</option>
+      {{range .Directions}}<option value="{{.Value}}"{{if eq .Value $f.Direction}} selected{{end}}>{{.Label}}</option>{{end}}
+    </select>
+    <select name="p_library" aria-label="Library">
+      <option value="">All libraries</option>
+      {{range .Libraries}}<option value="{{.Value}}"{{if eq .Value $f.Library}} selected{{end}}>{{.Label}}</option>{{end}}
+    </select>
+    <select name="p_type" aria-label="Artwork type">
+      <option value="">All artwork types</option>
+      {{range .Types}}<option value="{{.Value}}"{{if eq .Value $f.Type}} selected{{end}}>{{.Label}}</option>{{end}}
+    </select>
+    <select name="p_status" aria-label="Status">
+      <option value="">All statuses</option>
+      {{range .Statuses}}<option value="{{.Value}}"{{if eq .Value $f.Status}} selected{{end}}>{{.Label}}</option>{{end}}
+    </select>
+    <label class="opt" style="margin:0"><input type="checkbox" name="p_conflicts" value="1"{{if $f.Conflicts}} checked{{end}}><span>Conflicts only</span></label>
+    <button class="btn btn-outline btn-sm" type="submit">Filter</button>
+    {{if or $f.Direction $f.Library $f.Type $f.Status $f.Conflicts}}<a class="btn btn-outline btn-sm" href="status{{.ClearQuery}}">Clear</a>{{end}}
+  </form>
+  <div class="tablewrap"><table><thead><tr><th>Media</th><th>Library</th><th>Type</th><th>Direction</th><th>Action</th><th>Status</th><th>Details</th></tr></thead><tbody>
+  {{range .Changes}}<tr>
+    <td>{{if .Media}}{{.Media}}{{else}}—{{end}}{{if .Season}} · S{{.Season}}{{end}}</td>
+    <td>{{if .Library}}{{.Library}}{{else}}—{{end}}</td>
+    <td>{{typeLabel .ArtworkType}}</td>
+    <td class="meta">{{dirLabel .Direction}}</td>
+    <td>{{if .Action}}{{.Action}}{{else}}—{{end}}</td>
+    <td><span class="badge {{statusClass .Status}}"><span class="dot"></span>{{statusLabel .Status}}</span></td>
+    <td class="meta">{{detail .}}</td>
+  </tr>{{end}}
+  {{if not .Changes}}<tr><td colspan="7" class="empty">No changes match these filters.</td></tr>{{end}}
+  </tbody></table></div>
+  <div class="cardhead" style="margin:.75rem 0 0;align-items:center">
+    <p class="meta" style="margin:0">Page {{.Page}} of {{.Pages}}</p>
+    <div class="row">
+      {{if .HasPrev}}<a class="btn btn-outline btn-sm" href="status{{.PrevQuery}}">Previous</a>{{end}}
+      {{if .HasNext}}<a class="btn btn-outline btn-sm" href="status{{.NextQuery}}">Next</a>{{end}}
+    </div>
+  </div>
+  {{else}}
+  <p class="empty">No preview yet. Click Preview changes to simulate a sync. A real run also records its plan here.</p>
+  {{end}}
+</section>
 
 <section class="card">
   <h2>Libraries</h2>
@@ -305,7 +406,7 @@ var statusPage = template.Must(template.New("status").Funcs(template.FuncMap{"nu
   <p class="desc">{{when .StartedAt}}{{if .FinishedAt}} · took {{took .StartedAt .FinishedAt}}{{end}} · {{.Trigger}}{{if .DryRun}} · dry run (counts show what would change){{end}}{{if .Cancelled}} · <strong>cancelled</strong>{{end}}</p>
   {{if .Note}}<div class="callout">{{.Note}}</div>{{end}}
   <div class="stats">
-    {{if .PostersReverted}}<div class="stat"><div class="n">{{num .PostersReverted}}</div><div class="l">Posters reverted</div></div>{{else}}
+    {{if .PlexArtworkReverted}}<div class="stat"><div class="n">{{num .PlexArtworkReverted}}</div><div class="l">Plex artwork restored</div></div>{{else if .PostersReverted}}<div class="stat"><div class="n">{{num .PostersReverted}}</div><div class="l">Posters reverted</div></div>{{else}}
     <div class="stat"><div class="n">{{num .PlexItems}}</div><div class="l">Plex items checked</div></div>
     <div class="stat"><div class="n">{{num .PostersApplied}}</div><div class="l">Posters {{if .DryRun}}to apply{{else}}applied{{end}}</div></div>
     <div class="stat"><div class="n">{{num .PostersUnchanged}}</div><div class="l">Unchanged</div></div>
@@ -316,6 +417,10 @@ var statusPage = template.Must(template.New("status").Funcs(template.FuncMap{"nu
     {{if .LogosApplied}}<div class="stat"><div class="n">{{num .LogosApplied}}</div><div class="l">Logos {{if .DryRun}}to apply{{else}}applied{{end}}</div></div>{{end}}
     {{if .SeasonPostersApplied}}<div class="stat"><div class="n">{{num .SeasonPostersApplied}}</div><div class="l">Season posters {{if .DryRun}}to apply{{else}}applied{{end}}</div></div>{{end}}
     {{if .CollectionBackdropsApplied}}<div class="stat"><div class="n">{{num .CollectionBackdropsApplied}}</div><div class="l">Collection backdrops {{if .DryRun}}to apply{{else}}applied{{end}}</div></div>{{end}}
+    {{if .PostersToPlex}}<div class="stat"><div class="n">{{num .PostersToPlex}}</div><div class="l">Posters to Plex {{if .DryRun}}to write{{else}}written{{end}}</div></div>{{end}}
+    {{if .BackdropsToPlex}}<div class="stat"><div class="n">{{num .BackdropsToPlex}}</div><div class="l">Backdrops to Plex {{if .DryRun}}to write{{else}}written{{end}}</div></div>{{end}}
+    {{if .LogosToPlex}}<div class="stat"><div class="n">{{num .LogosToPlex}}</div><div class="l">Logos to Plex {{if .DryRun}}to write{{else}}written{{end}}</div></div>{{end}}
+    {{if .SeasonPostersToPlex}}<div class="stat"><div class="n">{{num .SeasonPostersToPlex}}</div><div class="l">Season posters to Plex {{if .DryRun}}to write{{else}}written{{end}}</div></div>{{end}}
     {{if .ArtworkUnchanged}}<div class="stat"><div class="n">{{num .ArtworkUnchanged}}</div><div class="l">Other artwork unchanged</div></div>{{end}}
     {{if .ArtworkMissing}}<div class="stat"><div class="n">{{num .ArtworkMissing}}</div><div class="l">Artwork not set in Plex</div></div>{{end}}
     {{if .LogosUndetermined}}<div class="stat"><div class="n">{{num .LogosUndetermined}}</div><div class="l">Logos with no clear selection</div></div>{{end}}
@@ -383,6 +488,20 @@ var statusPage = template.Must(template.New("status").Funcs(template.FuncMap{"nu
   </ul>
   {{else}}<p class="empty">Nothing to revert yet. This plugin hasn't applied any posters or created any collections. Dry runs don't count.</p>{{end}}
 </section>
+
+{{if .PlexUndo}}<section class="card">
+  <h2>Undo Plex writes</h2>
+  <p class="desc">Restores the artwork Plex showed before this plugin wrote to it. For each item and type the plugin reselects Plex's previous artwork candidate; if that candidate no longer exists, Plex falls back to its own default. {{num .PlexUndoTotal}} item artwork record{{if ne .PlexUndoTotal 1}}s{{end}} can be restored.</p>
+  <form method="post" action="revert-plex">
+    <input type="hidden" name="token" value="{{.FormToken}}">
+    <table><thead><tr><th style="width:2rem"></th><th>Plex library</th><th class="num">Artwork written</th></tr></thead><tbody>
+    {{range .PlexUndo}}<tr><td><input type="checkbox" name="library" value="{{.ID}}" id="undo-{{.ID}}"></td>
+      <td><label for="undo-{{.ID}}">{{.Title}}</label></td><td class="num">{{num .Count}}</td></tr>{{end}}
+    </tbody></table>
+    <label class="opt"><input type="checkbox" name="confirm"><span>I understand this restores the previous Plex artwork for the selected libraries</span></label>
+    <button class="btn btn-destructive" type="submit"{{if .Running}} disabled{{end}}>Restore selected libraries</button>
+  </form>
+</section>{{end}}
 ` + pageFoot))
 
 var messagePage = template.Must(template.New("msg").Parse(pageHead + `

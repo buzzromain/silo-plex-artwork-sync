@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -40,12 +41,16 @@ type plugin struct {
 	timer   *time.Timer
 	due     time.Time
 	running bool
-	mode    string // "sync" or "revert" while running
+	mode    string // "sync", "preview" or "revert" while running
 	rerun   bool   // a webhook arrived during a run
 	lastRun *runSummary
 
 	stop      context.CancelFunc // cancels the current run
 	cancelled bool               // the current run was cancelled from the status page
+
+	previewMu     sync.Mutex
+	previewBox    *previewResult // last plan, nil when none has run
+	previewCached bool
 
 	revertProg revertProgress
 	prog       syncProgress
@@ -154,6 +159,16 @@ var errBusy = errors.New("a sync is already running")
 
 // runSync runs one sync and records its summary.
 func (p *plugin) runSync(ctx context.Context, trigger string) (*runSummary, error) {
+	return p.runSyncMode(ctx, trigger, "sync")
+}
+
+// runPreview runs the same sync pipeline with writes disabled. It records the
+// plan under the preview keys and leaves the sync state untouched.
+func (p *plugin) runPreview(ctx context.Context) (*runSummary, error) {
+	return p.runSyncMode(ctx, "preview", "preview")
+}
+
+func (p *plugin) runSyncMode(ctx context.Context, trigger, mode string) (*runSummary, error) {
 	p.mu.Lock()
 	if p.running {
 		p.rerun = true
@@ -161,20 +176,27 @@ func (p *plugin) runSync(ctx context.Context, trigger string) (*runSummary, erro
 		return nil, errBusy
 	}
 	p.running = true
-	p.mode = "sync"
+	p.mode = mode
 	p.rerun = false
 	ctx = p.withStop(ctx)
-	if p.timer != nil {
-		p.timer.Stop()
-		p.timer = nil
+	if mode != "preview" {
+		// A preview must not call off a sync the webhook already scheduled.
+		if p.timer != nil {
+			p.timer.Stop()
+			p.timer = nil
+		}
+		p.due = time.Time{}
 	}
-	p.due = time.Time{}
 	cfg := p.cfg
+	if mode == "preview" {
+		cfg.DryRun = true
+	}
 	p.mu.Unlock()
 
 	p.prog.start()
 	summary := &runSummary{StartedAt: nowRFC3339(), Trigger: trigger, DryRun: cfg.DryRun}
-	err := p.doSync(ctx, cfg, summary)
+	rec := &changeRecorder{}
+	err := p.doSync(ctx, cfg, summary, rec)
 	if p.endStop() {
 		err = markCancelled(summary, err)
 	}
@@ -187,22 +209,56 @@ func (p *plugin) runSync(ctx context.Context, trigger string) (*runSummary, erro
 		"backdrops_applied", summary.BackdropsApplied, "logos_applied", summary.LogosApplied,
 		"season_posters_applied", summary.SeasonPostersApplied, "collection_backdrops_applied", summary.CollectionBackdropsApplied,
 		"artwork_unchanged", summary.ArtworkUnchanged, "seasons_not_in_silo", summary.SeasonsNotInSilo,
+		"posters_to_plex", summary.PostersToPlex, "backdrops_to_plex", summary.BackdropsToPlex,
+		"logos_to_plex", summary.LogosToPlex, "season_posters_to_plex", summary.SeasonPostersToPlex,
 		"unchanged", summary.PostersUnchanged, "not_in_silo", summary.NotInSilo,
 		"collections_created", summary.CollectionsCreated, "collections_updated", summary.CollectionsUpdated,
 		"collections_deleted", summary.CollectionsDeleted, "errors", summary.ErrorCount)
 
 	p.mu.Lock()
 	p.running = false
-	p.lastRun = summary
+	if mode != "preview" {
+		p.lastRun = summary
+	}
 	rerun := p.rerun
 	p.mu.Unlock()
 
 	if host := sdkruntime.Host(); host != nil {
+		changes, dropped := rec.snapshot()
+		if mode == "sync" && !cfg.DryRun {
+			// A real run's plan is mostly "unchanged" rows. Keep the actions it
+			// took and anything that needs attention; the summary still counts
+			// the rest.
+			kept := make([]Change, 0, len(changes))
+			for _, c := range changes {
+				if c.Status != ChangeUnchanged {
+					kept = append(kept, c)
+				}
+			}
+			changes = kept
+		}
+		previewCtx, previewCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		signature := ""
+		if pol, err := loadPolicy(previewCtx, host); err == nil {
+			signature = plexWriteSignature(cfg, pol.IDs)
+		}
+		plan := newPreviewResult(changes, dropped, previewMeta{
+			StartedAt: summary.StartedAt, FinishedAt: summary.FinishedAt,
+			Trigger: trigger, Mode: mode, DryRun: cfg.DryRun, Signature: signature, Summary: summary,
+		})
+		if perr := savePreview(previewCtx, host, plan); perr != nil {
+			p.log.Warn("save preview", "error", perr)
+		}
+		p.setPreviewCache(plan)
+		previewCancel()
+
 		saveCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		meta, _ := readMeta(saveCtx, host)
-		meta.LastRun = summary
-		if !rerun {
-			meta.PendingDue = ""
+		if mode != "preview" {
+			meta.LastRun = summary
+			if !rerun {
+				meta.PendingDue = ""
+			}
 		}
 		if werr := writeMeta(saveCtx, host, meta); werr != nil {
 			p.log.Warn("save run summary", "error", werr)
@@ -215,7 +271,7 @@ func (p *plugin) runSync(ctx context.Context, trigger string) (*runSummary, erro
 	return summary, err
 }
 
-func (p *plugin) doSync(ctx context.Context, cfg Config, summary *runSummary) error {
+func (p *plugin) doSync(ctx context.Context, cfg Config, summary *runSummary, rec *changeRecorder) error {
 	if err := cfg.validate(); err != nil {
 		return err
 	}
@@ -239,25 +295,45 @@ func (p *plugin) doSync(ctx context.Context, cfg Config, summary *runSummary) er
 	if err != nil {
 		return err
 	}
+	var links *linkStore
+	var undo *undoStore
+	if cfg.WritesToPlex() {
+		links, err = loadLinks(ctx, host)
+		if err != nil {
+			return err
+		}
+		undo, err = loadUndo(ctx, host)
+		if err != nil {
+			return err
+		}
+	}
+	meta, _ := readMeta(ctx, host)
+	allowPlexWrites := !cfg.WritesToPlex() || meta.PlexWriteApproval == plexWriteSignature(cfg, policy.IDs)
 	hostLibs, err := host.ListLibraries(ctx, "")
 	if err != nil {
 		return fmt.Errorf("list Silo libraries: %w", err)
 	}
 	s := &syncer{
-		selected:      pick,
-		rank:          policy.rankFunc(),
-		policy:        policy.signature(),
-		siloLibraries: hostLibraries(hostLibs),
-		libraryMap:    policy.Mapping,
-		combined:      normalizeCollectionMode(policy.CollMode) == collectionsCombined,
-		progress:      &p.prog,
-		cfg:           cfg,
-		catalog:       host,
-		plex:          newPlexClient(cfg.PlexURL, cfg.PlexToken),
-		silo:          newSiloClient(base, cfg.SiloAPIKey),
-		state:         state,
-		log:           p.logf,
-		summary:       summary,
+		selected:        pick,
+		rank:            policy.rankFunc(),
+		policy:          policy.signature(),
+		siloLibraries:   hostLibraries(hostLibs),
+		libraryMap:      policy.Mapping,
+		combined:        normalizeCollectionMode(policy.CollMode) == collectionsCombined,
+		progress:        &p.prog,
+		cfg:             cfg,
+		catalog:         host,
+		plex:            newPlexClient(cfg.PlexURL, cfg.PlexToken),
+		silo:            newSiloClient(base, cfg.SiloAPIKey),
+		media:           host,
+		plexW:           newPlexWriter(cfg.PlexURL, cfg.PlexToken),
+		state:           state,
+		links:           links,
+		undo:            undo,
+		allowPlexWrites: allowPlexWrites,
+		log:             p.logf,
+		summary:         summary,
+		rec:             rec,
 	}
 	return s.run(ctx)
 }
@@ -329,6 +405,14 @@ func (r *routesServer) Handle(_ context.Context, req *pluginv1.HandleHTTPRequest
 		return r.cancelForm(req), nil
 	case req.GetMethod() == http.MethodPost && path == "/revert":
 		return r.revert(req), nil
+	case req.GetMethod() == http.MethodPost && path == "/preview":
+		return r.previewForm(req), nil
+	case req.GetMethod() == http.MethodPost && path == "/run":
+		return r.runForm(req), nil
+	case req.GetMethod() == http.MethodPost && path == "/approve-plex":
+		return r.approvePlexForm(req), nil
+	case req.GetMethod() == http.MethodPost && path == "/revert-plex":
+		return r.revertPlexForm(req), nil
 	case req.GetMethod() == http.MethodGet && path == "/status":
 		return r.status(req), nil
 	}
@@ -464,7 +548,23 @@ func (r *routesServer) status(req *pluginv1.HandleHTTPRequest) *pluginv1.HandleH
 	_ = reverting
 	prog := p.progressView()
 	data := map[string]any{"WebhookURL": webhook, "Running": running, "Last": last,
-		"Mode": prog.Mode, "Progress": prog, "FormToken": p.token()}
+		"Mode": prog.Mode, "Progress": prog, "FormToken": p.token(), "GlobalDryRun": cfg.DryRun}
+	if dir := cfg.Direction(); dir == "" {
+		data["NoDirection"] = true
+		data["DirectionLabel"] = "No direction enabled"
+	} else {
+		data["DirectionLabel"] = directionLabel(dir)
+		if dir == directionBoth {
+			switch normalizeConflictPolicy(cfg.ConflictPolicy) {
+			case conflictPreferSilo:
+				data["ConflictPolicyLabel"] = "Silo wins conflicts"
+			case conflictSkip:
+				data["ConflictPolicyLabel"] = "conflicts skipped"
+			default:
+				data["ConflictPolicyLabel"] = "Plex wins conflicts"
+			}
+		}
+	}
 	{
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		tracked := p.statusRevertData(ctx, cfg)
@@ -475,6 +575,40 @@ func (r *routesServer) status(req *pluginv1.HandleHTTPRequest) *pluginv1.HandleH
 		}
 		data["CollectionCounts"] = counts
 		data["Libraries"], data["LibrariesError"] = libraryOptions(ctx, cfg)
+		query := url.Values{}
+		if q := req.GetQuery(); q != nil {
+			for k, v := range q.AsMap() {
+				query.Set(k, str(v))
+			}
+		}
+		if host := sdkruntime.Host(); host != nil {
+			if res, ok, perr := p.cachedPreview(ctx, host); perr != nil {
+				data["PreviewError"] = perr.Error()
+			} else if ok {
+				page := buildPreviewPage(res, previewFilterFromQuery(query), pageFromQuery(query))
+				data["Preview"] = page
+				data["PlexPending"] = page.PlexPending
+			}
+			if cfg.WritesToPlex() {
+				data["PlexWrites"] = true
+				sig := ""
+				if pol, err := loadPolicy(ctx, host); err == nil {
+					sig = plexWriteSignature(cfg, pol.IDs)
+				}
+				meta, _ := readMeta(ctx, host)
+				data["PlexLocked"] = meta.PlexWriteApproval != sig
+				data["PlexSignature"] = sig
+				if res, ok, _ := p.cachedPreview(ctx, host); ok {
+					data["PlexPreviewReady"] = res.Meta.DryRun && res.Meta.Signature == sig && res.Meta.Total > 0
+				}
+			}
+			if undo, total, uerr := undoOptions(ctx, host); uerr != nil {
+				data["PlexUndoError"] = uerr.Error()
+			} else if total > 0 {
+				data["PlexUndo"] = undo
+				data["PlexUndoTotal"] = total
+			}
+		}
 		cancel()
 	}
 	if !due.IsZero() {

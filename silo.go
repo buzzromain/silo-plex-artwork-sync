@@ -294,11 +294,18 @@ func multipartImage(field string, data []byte, extra map[string]string) (string,
 // doesn't replace it. contentID must be a movie or series; season and episode
 // IDs are never passed here.
 func (s *SiloClient) UploadPoster(ctx context.Context, contentID string, data []byte) error {
+	_, err := s.UploadPosterPath(ctx, contentID, data)
+	return err
+}
+
+// UploadPosterPath is UploadPoster, also returning Silo's stored artwork
+// reference for the uploaded image.
+func (s *SiloClient) UploadPosterPath(ctx context.Context, contentID string, data []byte) (string, error) {
 	data, err := fitForUpload(data)
 	if err != nil {
-		return err
+		return "", err
 	}
-	return s.UploadItemImage(ctx, contentID, "poster", data)
+	return s.UploadItemImagePath(ctx, contentID, "poster", data)
 }
 
 // UploadItemImage uploads an image of siloType ("poster", "backdrop" or
@@ -308,12 +315,23 @@ func (s *SiloClient) UploadPoster(ctx context.Context, contentID string, data []
 // must already fit Silo's limits (see fitArtwork). The upload is not
 // idempotent on Silo's side, so only a 429 (not processed) is retried.
 func (s *SiloClient) UploadItemImage(ctx context.Context, contentID, siloType string, data []byte) error {
+	_, err := s.UploadItemImagePath(ctx, contentID, siloType, data)
+	return err
+}
+
+// UploadItemImagePath is UploadItemImage, also returning Silo's stored artwork
+// reference.
+func (s *SiloClient) UploadItemImagePath(ctx context.Context, contentID, siloType string, data []byte) (string, error) {
 	ct, body, err := multipartImage("image", data, map[string]string{"type": siloType})
 	if err != nil {
-		return err
+		return "", err
 	}
-	return s.do(ctx, request{method: http.MethodPost, path: "/admin/items/" + url.PathEscape(contentID) + "/images/upload",
-		contentType: ct, body: body})
+	var out struct {
+		StoredPath string `json:"stored_path"`
+	}
+	err = s.do(ctx, request{method: http.MethodPost, path: "/admin/items/" + url.PathEscape(contentID) + "/images/upload",
+		contentType: ct, body: body, out: &out})
+	return out.StoredPath, err
 }
 
 // siloSeason is one season of a Silo series.

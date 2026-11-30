@@ -1,13 +1,13 @@
 {
   "plugin_id": "community.kometa-sync",
-  "version": "0.5.1",
+  "version": "0.6.0-rc1",
   "checksum": "__CHECKSUM__",
   "silo_api_version": "v1",
   "category": "Artwork",
   "presentation": {
     "display_name": "Plex Artwork Sync",
-    "summary": "Keeps Silo's movie, series, season and collection artwork matching Plex, including Kometa's overlays.",
-    "description_markdown": "Mirrors artwork and collections from Plex into Silo: movie and series posters, and optionally backdrops, clear logos, season posters and collection backdrops. Works great with Kometa: by default it copies the posters Kometa has overlaid, and Kometa's run_end webhook starts a sync after every Kometa run. Episode artwork is never touched, and nothing is ever written to Plex.",
+    "summary": "Keeps Silo's movie, series, season and collection artwork matching Plex, including Kometa's overlays, and can optionally write Silo's artwork back into Plex.",
+    "description_markdown": "Mirrors artwork and collections from Plex into Silo: movie and series posters, and optionally backdrops, clear logos, season posters and collection backdrops. Works great with Kometa: by default it copies the posters Kometa has overlaid, and Kometa's run_end webhook starts a sync after every Kometa run. Episode artwork is never touched. Plex is read only until you turn on Sync Silo → Plex; that direction needs a reviewed preview and explicit confirmation.",
     "setup_markdown": "1. Create an admin API key in Silo and paste it into the settings.\n2. Enter your Plex URL and token, and set a webhook secret.\n3. Open the plugin's status page to choose libraries.\n4. With Kometa, copy the webhook URL from the status page into Kometa's `webhooks: run_end:` setting. Without Kometa, turn off \"Only posters Kometa has overlaid\" and give the Plex Artwork Sync task a schedule.",
     "publisher_name": "Departed69",
     "license_spdx": "AGPL-3.0-or-later"
@@ -63,6 +63,30 @@
       "access": "admin"
     },
     {
+      "id": "preview",
+      "method": "POST",
+      "path": "/preview",
+      "access": "admin"
+    },
+    {
+      "id": "run",
+      "method": "POST",
+      "path": "/run",
+      "access": "admin"
+    },
+    {
+      "id": "approve-plex",
+      "method": "POST",
+      "path": "/approve-plex",
+      "access": "admin"
+    },
+    {
+      "id": "revert-plex",
+      "method": "POST",
+      "path": "/revert-plex",
+      "access": "admin"
+    },
+    {
       "id": "cancel",
       "method": "POST",
       "path": "/cancel",
@@ -96,7 +120,7 @@
       "title": "Plex Artwork Sync",
       "description": "Connection and sync settings.",
       "required": true,
-      "json_schema": "{\"type\":\"object\",\"properties\":{\"plex_url\":{\"type\":\"string\"},\"plex_token\":{\"type\":\"string\"},\"silo_api_key\":{\"type\":\"string\"},\"silo_internal_url\":{\"type\":\"string\"},\"webhook_secret\":{\"type\":\"string\"},\"delay_minutes\":{\"type\":\"number\"},\"only_overlaid\":{\"type\":\"boolean\"},\"sync_collections\":{\"type\":\"boolean\"},\"delete_removed_collections\":{\"type\":\"boolean\"},\"dry_run\":{\"type\":\"boolean\"},\"sync_posters\":{\"type\":\"boolean\"},\"sync_backdrops\":{\"type\":\"boolean\"},\"sync_logos\":{\"type\":\"boolean\"},\"sync_season_posters\":{\"type\":\"boolean\"},\"sync_collection_backdrops\":{\"type\":\"boolean\"}},\"required\":[\"plex_url\",\"plex_token\",\"silo_api_key\",\"webhook_secret\"]}",
+      "json_schema": "{\"type\":\"object\",\"properties\":{\"plex_url\":{\"type\":\"string\"},\"plex_token\":{\"type\":\"string\"},\"silo_api_key\":{\"type\":\"string\"},\"silo_internal_url\":{\"type\":\"string\"},\"webhook_secret\":{\"type\":\"string\"},\"delay_minutes\":{\"type\":\"number\"},\"only_overlaid\":{\"type\":\"boolean\"},\"sync_collections\":{\"type\":\"boolean\"},\"delete_removed_collections\":{\"type\":\"boolean\"},\"dry_run\":{\"type\":\"boolean\"},\"sync_from_plex\":{\"type\":\"boolean\"},\"sync_to_plex\":{\"type\":\"boolean\"},\"conflict_policy\":{\"type\":\"string\"},\"sync_posters\":{\"type\":\"boolean\"},\"sync_backdrops\":{\"type\":\"boolean\"},\"sync_logos\":{\"type\":\"boolean\"},\"sync_season_posters\":{\"type\":\"boolean\"},\"sync_collection_backdrops\":{\"type\":\"boolean\"}},\"required\":[\"plex_url\",\"plex_token\",\"silo_api_key\",\"webhook_secret\"]}",
       "admin_form": {
         "submit_label": "Save",
         "fields": [
@@ -206,9 +230,30 @@
           {
             "key": "dry_run",
             "label": "Dry run",
-            "description": "Log what would change without writing anything to Silo.",
+            "description": "Simulate both directions. Nothing is written to Plex or Silo, no collection is created or changed, and the sync state is left untouched. Scheduled runs and Kometa webhooks follow it. The status page's Preview changes button runs a one-off simulation without changing this switch.",
             "control": "ADMIN_FORM_CONTROL_SWITCH",
             "default_value": false
+          },
+          {
+            "key": "sync_from_plex",
+            "label": "Sync Plex → Silo",
+            "description": "Copy the artwork Plex shows into Silo. On by default. The artwork-type switches below apply to this direction too.",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "default_value": true
+          },
+          {
+            "key": "sync_to_plex",
+            "label": "Sync Silo → Plex",
+            "description": "Write the artwork Silo shows into Plex. Off by default. Real writes need a reviewed preview and confirmation. Turn on both directions for bidirectional sync; when only this one is on, Plex → Silo is off.",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "default_value": false
+          },
+          {
+            "key": "conflict_policy",
+            "label": "Conflict policy",
+            "description": "Used only when both directions are on and both changed the same artwork: prefer_plex (default), prefer_silo, or skip. Unknown values fall back to prefer_plex. Any change to this value asks for a new reviewed preview.",
+            "control": "ADMIN_FORM_CONTROL_TEXT",
+            "default_value": "prefer_plex"
           }
         ]
       }

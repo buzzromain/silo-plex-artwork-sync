@@ -136,6 +136,8 @@ func (s *syncer) artworkError(t ArtworkType, format string, args ...any) {
 		s.summary.ErrorsByType[string(t)]++
 	}
 	s.mu.Unlock()
+	message := fmt.Sprintf(format, args...)
+	s.record(Change{ArtworkType: string(t), Status: ChangeError, Action: "skip", Limitation: message})
 	s.addError(string(t)+" "+format, args...)
 }
 
@@ -146,15 +148,39 @@ func (s *syncer) planItemArtwork(ctx context.Context, winners []posterCandidate)
 	var jobs []ArtworkJob
 	add := func(c posterCandidate, t ArtworkType, path string) {
 		key := artworkKey(c.sec, c.job.item.RatingKey, t)
+		change := Change{Media: itemLabel(c.job.item), Library: c.sec.Title, ArtworkType: string(t),
+			SiloItem: c.job.contentID, After: path}
+		if s.inboundSuppressed(key) {
+			change.Status, change.Action = ChangeConflict, "skip"
+			change.Reason = "changed in both servers; left to the Silo → Plex direction under the conflict policy"
+			change.Conflict = "both sides changed since the last sync"
+			s.record(change)
+			return
+		}
 		if path == "" {
 			s.countArtwork(func(r *runSummary) { r.ArtworkMissing++ })
+			change.Status, change.Action = ChangeMissingSource, "skip"
+			change.Reason = "Plex has no " + artworkTypeLabel(string(t)) + " for this item"
+			s.record(change)
 			return
 		}
 		val := fingerprint(path, c.job.contentID)
 		if recorded(s.state.artworkVal(key), val) {
 			s.countArtwork(func(r *runSummary) { r.ArtworkUnchanged++ })
+			change.Status, change.Action = ChangeUnchanged, "keep"
+			change.Reason = artworkTypeLabel(string(t)) + " already matches Plex"
+			change.Before = pathOnly(s.state.artworkVal(key))
+			s.record(change)
 			return
 		}
+		change.Status, change.Action = ChangeWouldUpload, "upload"
+		change.Reason = "no " + artworkTypeLabel(string(t)) + " has been synced for this item yet"
+		if prev := s.state.artworkVal(key); prev != "" {
+			change.Status, change.Action = ChangeWouldReplace, "replace"
+			change.Reason = artworkTypeLabel(string(t)) + " changed in Plex"
+			change.Before = pathOnly(prev)
+		}
+		s.record(change)
 		jobs = append(jobs, ArtworkJob{Type: t, Title: itemLabel(c.job.item), RatingKey: c.job.item.RatingKey,
 			Path: path, SiloID: c.job.contentID, Owner: c.job.contentID, StateKey: key, StateVal: val})
 	}
@@ -166,7 +192,7 @@ func (s *syncer) planItemArtwork(ctx context.Context, winners []posterCandidate)
 			add(c, ArtBackdrop, c.job.item.Art)
 		}
 		if s.cfg.SyncLogos {
-			path, ok := s.selectedLogo(ctx, c.job.item)
+			path, ok := s.selectedLogo(ctx, c.sec, c.job.item)
 			if ok {
 				add(c, ArtLogo, path)
 			}
@@ -180,10 +206,10 @@ func (s *syncer) planItemArtwork(ctx context.Context, winners []posterCandidate)
 // server leaves it out, /clearLogos is asked which entry is selected. ok is
 // false when the selection can't be told reliably; that is reported, never
 // guessed.
-func (s *syncer) selectedLogo(ctx context.Context, it plexItem) (string, bool) {
+func (s *syncer) selectedLogo(ctx context.Context, sec plexSection, it plexItem) (string, bool) {
 	if path, listed := it.clearLogo(); listed {
 		if path != "" && !isPlexPath(path) {
-			s.logoUndetermined(it, "selected logo is not served by Plex")
+			s.logoUndetermined(sec, it, "selected logo is not served by Plex")
 			return "", false
 		}
 		return path, true
@@ -194,16 +220,18 @@ func (s *syncer) selectedLogo(ctx context.Context, it plexItem) (string, bool) {
 		s.artworkError(ArtLogo, "%s: read Plex logos: %v", itemLabel(it), err)
 		return "", false
 	case !ok:
-		s.logoUndetermined(it, "Plex marks no single local logo as selected")
+		s.logoUndetermined(sec, it, "Plex marks no single local logo as selected")
 		return "", false
 	}
 	return path, true
 }
 
-func (s *syncer) logoUndetermined(it plexItem, why string) {
+func (s *syncer) logoUndetermined(sec plexSection, it plexItem, why string) {
 	s.countArtwork(func(r *runSummary) { r.LogosUndetermined++ })
 	s.log("logo skipped: selection not identifiable", "artwork_type", ArtLogo, "title", itemLabel(it),
 		"plex_rating_key", it.RatingKey, "reason", why)
+	s.record(Change{Media: itemLabel(it), Library: sec.Title, ArtworkType: string(ArtLogo),
+		Status: ChangeSkipped, Action: "skip", Reason: why})
 }
 
 // planSeasonPosters lists the season poster jobs for the winning copy of each
@@ -262,14 +290,28 @@ func (s *syncer) planShowSeasons(ctx context.Context, c posterCandidate) []Artwo
 	for _, se := range seasons {
 		if se.Thumb == "" {
 			s.countArtwork(func(r *runSummary) { r.ArtworkMissing++ })
+			s.record(Change{Media: itemLabel(show), Library: c.sec.Title, ArtworkType: string(ArtSeasonPoster),
+				Status: ChangeMissingSource, Action: "skip", Season: *se.Index, SiloItem: c.job.contentID,
+				Reason: "Plex has no poster for this season"})
 			continue
 		}
 		val := fingerprint(se.Thumb, c.job.contentID)
+		key := seasonKey(c.sec, show.RatingKey, *se.Index)
+		if s.inboundSuppressed(key) {
+			s.record(Change{Media: itemLabel(show), Library: c.sec.Title, ArtworkType: string(ArtSeasonPoster),
+				Status: ChangeConflict, Action: "skip", Season: *se.Index, SiloItem: c.job.contentID,
+				Reason:   "changed in both servers; left to the Silo → Plex direction under the conflict policy",
+				Conflict: "both sides changed since the last sync"})
+			continue
+		}
 		s.mu.Lock()
-		stored := s.state.artworkVal(seasonKey(c.sec, show.RatingKey, *se.Index))
+		stored := s.state.artworkVal(key)
 		s.mu.Unlock()
 		if recorded(stored, val) {
 			s.countArtwork(func(r *runSummary) { r.ArtworkUnchanged++ })
+			s.record(Change{Media: itemLabel(show), Library: c.sec.Title, ArtworkType: string(ArtSeasonPoster),
+				Status: ChangeUnchanged, Action: "keep", Season: *se.Index, SiloItem: c.job.contentID,
+				Reason: "season poster already matches Plex", Before: pathOnly(stored), After: se.Thumb})
 			continue
 		}
 		changed = append(changed, pending{number: *se.Index, path: se.Thumb})
@@ -289,8 +331,23 @@ func (s *syncer) planShowSeasons(ctx context.Context, c posterCandidate) []Artwo
 			s.countArtwork(func(r *runSummary) { r.SeasonsNotInSilo++ })
 			s.log("season not in Silo", "artwork_type", ArtSeasonPoster, "title", itemLabel(show),
 				"silo_item", c.job.contentID, "season_number", p.number, "status", "skipped")
+			s.record(Change{Media: itemLabel(show), Library: c.sec.Title, ArtworkType: string(ArtSeasonPoster),
+				Status: ChangeNoMatch, Action: "skip", Season: p.number, SiloItem: c.job.contentID,
+				Reason: "Silo has no season with this number", After: p.path})
 			continue
 		}
+		s.mu.Lock()
+		stored := s.state.artworkVal(seasonKey(c.sec, show.RatingKey, p.number))
+		s.mu.Unlock()
+		change := Change{Media: itemLabel(show), Library: c.sec.Title, ArtworkType: string(ArtSeasonPoster),
+			Status: ChangeWouldUpload, Action: "upload", Season: p.number, SiloItem: id,
+			Reason: "no season poster has been synced yet", After: p.path}
+		if stored != "" {
+			change.Status, change.Action = ChangeWouldReplace, "replace"
+			change.Reason = "season poster changed in Plex"
+			change.Before = pathOnly(stored)
+		}
+		s.record(change)
 		// The fingerprint names the series, not the season ID: the season ID
 		// is only known after asking Silo, which unchanged seasons skip.
 		jobs = append(jobs, ArtworkJob{Type: ArtSeasonPoster, Title: itemLabel(show), RatingKey: show.RatingKey,
@@ -378,7 +435,7 @@ func (s *syncer) applyArtworkJob(ctx context.Context, j ArtworkJob) (applied boo
 	if err != nil {
 		return false, err
 	}
-	err = s.silo.UploadItemImage(ctx, j.SiloID, j.Type.siloType(), data)
+	_, err = s.silo.UploadItemImagePath(ctx, j.SiloID, j.Type.siloType(), data)
 	if errors.Is(err, errNotFound) {
 		// Re-keyed or removed in Silo since the lookup. Nothing is recorded,
 		// so the next run looks the item up again.
@@ -390,6 +447,9 @@ func (s *syncer) applyArtworkJob(ctx context.Context, j ArtworkJob) (applied boo
 	s.mu.Lock()
 	s.state.setArtwork(j.StateKey, j.recordValue(val))
 	s.mu.Unlock()
+	if s.cfg.Direction() == directionBoth && s.links != nil {
+		s.links.set(linkKeyFor(j.Owner, j.Type, j.Season), linkState{Plex: j.Path, SiloUnknown: true})
+	}
 	s.log("artwork applied", j.logArgs("applied")...)
 	return true, nil
 }

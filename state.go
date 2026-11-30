@@ -39,22 +39,23 @@ type collectionRecord struct {
 
 // runSummary is persisted so the status page survives plugin restarts.
 type runSummary struct {
-	StartedAt          string `json:"started_at"`
-	FinishedAt         string `json:"finished_at,omitempty"`
-	Trigger            string `json:"trigger"`
-	DryRun             bool   `json:"dry_run,omitempty"`
-	PlexItems          int    `json:"plex_items"`
-	PostersApplied     int    `json:"posters_applied"`
-	PostersUnchanged   int    `json:"posters_unchanged"`
-	NotInSilo          int    `json:"not_in_silo"`
-	NoTMDBID           int    `json:"no_tmdb_id"`
-	CollectionsCreated int    `json:"collections_created"`
-	CollectionsUpdated int    `json:"collections_updated"`
-	CollectionsDeleted int    `json:"collections_deleted"`
-	PostersReverted    int    `json:"posters_reverted,omitempty"`
-	Cancelled          bool   `json:"cancelled,omitempty"`
-	Note               string `json:"note,omitempty"`
-	DuplicatesSkipped  int    `json:"duplicates_skipped,omitempty"`
+	StartedAt           string `json:"started_at"`
+	FinishedAt          string `json:"finished_at,omitempty"`
+	Trigger             string `json:"trigger"`
+	DryRun              bool   `json:"dry_run,omitempty"`
+	PlexItems           int    `json:"plex_items"`
+	PostersApplied      int    `json:"posters_applied"`
+	PostersUnchanged    int    `json:"posters_unchanged"`
+	NotInSilo           int    `json:"not_in_silo"`
+	NoTMDBID            int    `json:"no_tmdb_id"`
+	CollectionsCreated  int    `json:"collections_created"`
+	CollectionsUpdated  int    `json:"collections_updated"`
+	CollectionsDeleted  int    `json:"collections_deleted"`
+	PostersReverted     int    `json:"posters_reverted,omitempty"`
+	PlexArtworkReverted int    `json:"plex_artwork_reverted,omitempty"`
+	Cancelled           bool   `json:"cancelled,omitempty"`
+	Note                string `json:"note,omitempty"`
+	DuplicatesSkipped   int    `json:"duplicates_skipped,omitempty"`
 
 	// Artwork beyond movie and series posters (absent on 0.5.0 summaries).
 	BackdropsApplied           int            `json:"backdrops_applied,omitempty"`
@@ -67,13 +68,18 @@ type runSummary struct {
 	SeasonsNotInSilo           int            `json:"seasons_not_in_silo,omitempty"`
 	ErrorsByType               map[string]int `json:"errors_by_type,omitempty"`
 	CollectionsChecked         int            `json:"collections_checked,omitempty"`
+	PostersToPlex              int            `json:"posters_to_plex,omitempty"`
+	BackdropsToPlex            int            `json:"backdrops_to_plex,omitempty"`
+	LogosToPlex                int            `json:"logos_to_plex,omitempty"`
+	SeasonPostersToPlex        int            `json:"season_posters_to_plex,omitempty"`
 	Errors                     []string       `json:"errors,omitempty"`
 	ErrorCount                 int            `json:"error_count"`
 }
 
 type metaState struct {
-	PendingDue string      `json:"pending_due,omitempty"` // RFC3339; a webhook-requested run not yet done
-	LastRun    *runSummary `json:"last_run,omitempty"`
+	PendingDue        string      `json:"pending_due,omitempty"` // RFC3339; a webhook-requested run not yet done
+	LastRun           *runSummary `json:"last_run,omitempty"`
+	PlexWriteApproval string      `json:"plex_write_approval,omitempty"`
 }
 
 type stateStore struct {

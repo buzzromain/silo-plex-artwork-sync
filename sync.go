@@ -33,8 +33,16 @@ type syncer struct {
 	catalog  presenceLookup
 	plex     *PlexClient
 	silo     *SiloClient
+	media    mediaLister
+	plexW    *PlexWriter
 	state    *stateStore
+	links    *linkStore
+	undo     *undoStore
 	progress *syncProgress // nil-safe
+	rec      *changeRecorder
+
+	allowPlexWrites bool
+	suppressInbound map[string]bool
 
 	siloLibraries []siloLibrary                  // for placing collections
 	libraryMap    map[string]int                 // Plex section ID -> chosen Silo library
@@ -46,8 +54,25 @@ type syncer struct {
 	rank          func(plexSection, plexItem) int // nil: highest resolution wins
 	policy        string                          // duplicate-policy signature
 
-	mu      sync.Mutex
-	summary *runSummary
+	mu         sync.Mutex
+	suppressMu sync.Mutex
+	summary    *runSummary
+}
+
+// record adds one planned decision to the preview. Callers that do not want a
+// plan leave syncer.rec nil.
+func (s *syncer) record(c Change) {
+	if s.rec == nil {
+		return
+	}
+	c.Direction = directionPlexToSilo
+	if c.Source == "" {
+		c.Source = "Plex"
+	}
+	if c.Target == "" {
+		c.Target = "Silo"
+	}
+	s.rec.add(c)
 }
 
 func (s *syncer) addError(format string, args ...any) {
@@ -144,6 +169,11 @@ func (s *syncer) run(ctx context.Context) error {
 		s.summary.Note = "No libraries are selected, so nothing was synced. Choose libraries on this page."
 		return nil
 	}
+	if !s.cfg.ReadsPlexForSilo() && !s.cfg.WritesToPlex() {
+		s.summary.Note = "Both sync directions are off. Turn on Sync Plex → Silo, Sync Silo → Plex, or both in the plugin settings."
+		return nil
+	}
+	s.recordConfigSkips()
 
 	var cands, extraCands []posterCandidate
 	var unlabeled []posterJob
@@ -157,6 +187,8 @@ func (s *syncer) run(ctx context.Context) error {
 		s.progress.add(1)
 		if err != nil {
 			s.addError("posters in %q: %v", sec.Title, err)
+			s.record(Change{Library: sec.Title, ArtworkType: "poster", Status: ChangeError,
+				Action: "skip", Limitation: err.Error()})
 			continue
 		}
 		cands = append(cands, c...)
@@ -169,25 +201,41 @@ func (s *syncer) run(ctx context.Context) error {
 	}
 	migration := "winner:" + policy
 	forceShared := !s.state.migrated(ctx, migration)
-	var applyErr error
-	if !s.cfg.NoPosters {
-		applyErr = s.applyPosters(ctx, s.pickPosters(cands, unlabeled, forceShared))
+	outboundCands := cands
+	if len(extraCands) > 0 {
+		outboundCands = extraCands
 	}
-	if applyErr == nil && s.cfg.wantsItemExtras() {
-		applyErr = s.syncItemArtwork(ctx, extraCands)
+	outboundErr := s.syncOutbound(ctx, outboundCands)
+	var applyErr error
+	if s.cfg.ReadsPlexForSilo() {
+		if !s.cfg.NoPosters {
+			applyErr = s.applyPosters(ctx, s.pickPosters(cands, unlabeled, forceShared))
+		}
+		if applyErr == nil && s.cfg.wantsItemExtras() {
+			applyErr = s.syncItemArtwork(ctx, extraCands)
+		}
+	}
+	if err := s.links.flush(ctx); err != nil {
+		return err
 	}
 	if err := s.state.flush(ctx); err != nil {
 		return err
 	}
+	if outboundErr != nil {
+		return outboundErr
+	}
 	if applyErr != nil {
 		return applyErr
 	}
-	if forceShared && !s.cfg.NoPosters && !s.cfg.DryRun && s.summary.ErrorCount == 0 {
+	if forceShared && s.cfg.ReadsPlexForSilo() && !s.cfg.NoPosters && !s.cfg.DryRun && s.summary.ErrorCount == 0 {
 		if err := s.state.markMigrated(ctx, migration); err != nil {
 			s.addError("save migration: %v", err)
 		}
 	}
 
+	if !s.cfg.ReadsPlexForSilo() {
+		return nil
+	}
 	if !s.cfg.SyncCollections {
 		if s.summary.Note == "" {
 			s.summary.Note = "Plex collections are turned off in the plugin settings, so collections were not checked."
@@ -195,6 +243,28 @@ func (s *syncer) run(ctx context.Context) error {
 		return nil
 	}
 	return s.syncCollections(ctx, wanted)
+}
+
+// recordConfigSkips lists the artwork types turned off in settings, so a
+// preview shows why they are absent instead of silently leaving them out.
+func (s *syncer) recordConfigSkips() {
+	for _, o := range []struct {
+		enabled bool
+		typ     string
+		label   string
+	}{
+		{!s.cfg.NoPosters, "poster", "Poster sync"},
+		{s.cfg.SyncBackdrops, "backdrop", "Backdrop sync"},
+		{s.cfg.SyncLogos, "logo", "Logo sync"},
+		{s.cfg.SyncSeasonPosters, "season_poster", "Season poster sync"},
+		{s.cfg.SyncCollections, "collection", "Collection sync"},
+		{s.cfg.SyncCollectionBackdrops, "collection_backdrop", "Collection backdrop sync"},
+	} {
+		if !o.enabled {
+			s.record(Change{ArtworkType: o.typ, Status: ChangeSkipped, Action: "skip",
+				Reason: o.label + " is turned off in plugin settings"})
+		}
+	}
 }
 
 func mediaTypeFor(sec plexSection) string {
@@ -226,6 +296,8 @@ type posterJob struct {
 	contentID string
 	mediaType string // "movie" or "tv", for looking the item up again
 	tmdb      string
+	library   string
+	siloLib   string
 	stateKey  string
 	stateVal  string
 	forget    bool // overlay removed in Plex: push the clean poster once, then stop tracking
@@ -321,7 +393,11 @@ func (s *syncer) collectPosters(ctx context.Context, sec plexSection, order int)
 		for _, c := range all {
 			if c.job.item.Thumb != "" {
 				posters = append(posters, c)
+				continue
 			}
+			s.record(Change{Media: itemLabel(c.job.item), Library: sec.Title, ArtworkType: "poster",
+				Status: ChangeMissingSource, Action: "skip", Reason: "Plex has no poster for this item",
+				SiloItem: c.job.contentID})
 		}
 		if label == "" {
 			extras = all
@@ -330,7 +406,7 @@ func (s *syncer) collectPosters(ctx context.Context, sec plexSection, order int)
 			unlabeled = s.unlabeledJobs(ctx, sec, items)
 		}
 	}
-	if !s.cfg.wantsItemExtras() {
+	if !s.cfg.wantsItemExtras() && !s.cfg.WritesToPlex() {
 		return posters, unlabeled, nil, nil
 	}
 	if !s.cfg.NoPosters && label == "" {
@@ -360,6 +436,10 @@ func (s *syncer) candidates(ctx context.Context, sec plexSection, order int, ite
 	}
 
 	var out []posterCandidate
+	candidateType := "poster"
+	if s.cfg.NoPosters {
+		candidateType = "artwork"
+	}
 	s.mu.Lock()
 	if count {
 		s.summary.PlexItems += len(items)
@@ -369,6 +449,8 @@ func (s *syncer) candidates(ctx context.Context, sec plexSection, order int, ite
 		if tmdb == "" {
 			if count {
 				s.summary.NoTMDBID++
+				s.record(Change{Media: itemLabel(it), Library: sec.Title, ArtworkType: candidateType,
+					Status: ChangeNoMatch, Action: "skip", Reason: "Plex has no TMDB id for this item"})
 			}
 			continue
 		}
@@ -376,6 +458,8 @@ func (s *syncer) candidates(ctx context.Context, sec plexSection, order int, ite
 		if !ok || match.MediaID == "" {
 			if count {
 				s.summary.NotInSilo++
+				s.record(Change{Media: itemLabel(it), Library: sec.Title, ArtworkType: candidateType,
+					Status: ChangeNoMatch, Action: "skip", Reason: "not in Silo (items are matched by TMDB id)"})
 			}
 			continue
 		}
@@ -384,7 +468,7 @@ func (s *syncer) candidates(ctx context.Context, sec plexSection, order int, ite
 		key := posterKey(sec, it.RatingKey)
 		val := it.Thumb + "|" + match.MediaID
 		out = append(out, posterCandidate{
-			job:     posterJob{item: it, contentID: match.MediaID, mediaType: mediaTypeFor(sec), tmdb: tmdb, stateKey: key, stateVal: val},
+			job:     posterJob{item: it, contentID: match.MediaID, mediaType: mediaTypeFor(sec), tmdb: tmdb, library: sec.Title, siloLib: match.LibraryID, stateKey: key, stateVal: val},
 			sec:     sec,
 			rank:    s.rankOf(sec, it),
 			order:   order,
@@ -416,6 +500,7 @@ func (s *syncer) syncItemArtwork(ctx context.Context, cands []posterCandidate) e
 // winners picks, per Silo item, the copy whose artwork is used: the highest
 // ranked, then the earliest library.
 func (s *syncer) winners(cands []posterCandidate) []posterCandidate {
+	cands = dedupeCandidates(cands)
 	byItem := map[string]int{}
 	var out []posterCandidate
 	for _, c := range cands {
@@ -432,11 +517,28 @@ func (s *syncer) winners(cands []posterCandidate) []posterCandidate {
 	return out
 }
 
+// dedupeCandidates drops repeated listings of the same Plex item. Plex can
+// return an item twice (for example while its scanner catches up); a repeated
+// rating key is the same item, not a second library copy.
+func dedupeCandidates(cands []posterCandidate) []posterCandidate {
+	seen := make(map[string]bool, len(cands))
+	out := make([]posterCandidate, 0, len(cands))
+	for _, c := range cands {
+		if seen[c.job.stateKey] {
+			continue
+		}
+		seen[c.job.stateKey] = true
+		out = append(out, c)
+	}
+	return out
+}
+
 // pickPosters decides what to push when several Plex libraries hold the same
 // Silo item (for example Movies and Movies 4k): only the highest-resolution
 // copy's poster is used. forceShared re-pushes the winner of every shared
 // item once, to correct items an older version left on the lower-res poster.
 func (s *syncer) pickPosters(cands []posterCandidate, unlabeled []posterJob, forceShared bool) []posterJob {
+	cands = dedupeCandidates(cands)
 	byItem := map[string][]posterCandidate{}
 	var order []string
 	for _, c := range cands {
@@ -450,14 +552,64 @@ func (s *syncer) pickPosters(cands []posterCandidate, unlabeled []posterJob, for
 	defer s.mu.Unlock()
 	for _, id := range order {
 		group := byItem[id]
-		win := group[0]
-		for _, c := range group[1:] {
+		winIdx := 0
+		for i, c := range group[1:] {
+			win := group[winIdx]
 			if c.rank > win.rank || (c.rank == win.rank && c.order < win.order) {
-				win = c
+				winIdx = i + 1
 			}
 		}
+		win := group[winIdx]
+		if s.inboundSuppressed(win.job.stateKey) {
+			s.record(Change{Media: itemLabel(win.job.item), Library: win.sec.Title, ArtworkType: "poster",
+				Action: "skip", Status: ChangeConflict, SiloItem: win.job.contentID,
+				Reason:   "changed in both servers; left to the Silo → Plex direction under the conflict policy",
+				Conflict: "both sides changed since the last sync"})
+			continue
+		}
 		s.summary.DuplicatesSkipped += len(group) - 1
-		if win.changed || (forceShared && len(group) > 1) {
+		prev := s.state.posterThumb(win.job.stateKey)
+		apply := win.changed || (forceShared && len(group) > 1)
+		status, action, reason := ChangeUnchanged, "keep", "poster already matches Plex"
+		if apply {
+			status, action, reason = ChangeWouldUpload, "upload", "no poster has been synced for this item yet"
+			if prev != "" {
+				status, action, reason = ChangeWouldReplace, "replace", "poster changed in Plex"
+			}
+			if forceShared && len(group) > 1 && !win.changed {
+				status, action, reason = ChangeWouldReplace, "replace", "duplicate-library choice changed; the winning poster is re-sent once"
+				if prev == "" {
+					status = ChangeWouldUpload
+				}
+			}
+		}
+		s.record(Change{Media: itemLabel(win.job.item), Library: win.sec.Title, ArtworkType: "poster",
+			Action: action, Reason: reason, Status: status, SiloItem: win.job.contentID,
+			Before: pathOnly(prev), After: win.job.item.Thumb})
+		for i, c := range group {
+			if i == winIdx {
+				continue
+			}
+			library := c.sec.Title
+			change := Change{Media: itemLabel(c.job.item), Library: library, ArtworkType: "poster",
+				Action: "skip", SiloItem: win.job.contentID, After: c.job.item.Thumb}
+			if sectionID(c.sec) == sectionID(win.sec) {
+				change.Status = ChangeSkipped
+				change.Reason = "another Plex item in the same library maps to this title (for example an edition); the higher-ranked copy wins"
+			} else {
+				winName := win.sec.Title
+				if win.sec.Title == c.sec.Title {
+					winName += " (section " + win.sec.Key + ")"
+					library += " (section " + c.sec.Key + ")"
+				}
+				change.Library = library
+				change.Status = ChangeConflict
+				change.Reason = "same title is also in " + winName + "; that copy wins under " + policyLabel(s.policy)
+				change.Conflict = "Plex holds this title in more than one library"
+			}
+			s.record(change)
+		}
+		if apply {
 			jobs = append(jobs, win.job)
 		} else {
 			s.summary.PostersUnchanged++
@@ -467,9 +619,15 @@ func (s *syncer) pickPosters(cands []posterCandidate, unlabeled []posterJob, for
 	// library still pushes keeps the other library's poster.
 	for _, j := range unlabeled {
 		if _, stillPushed := byItem[j.contentID]; stillPushed {
-			s.state.deletePoster(j.stateKey)
+			if !s.cfg.DryRun {
+				s.state.deletePoster(j.stateKey)
+			}
 			continue
 		}
+		s.record(Change{Media: itemLabel(j.item), ArtworkType: "poster", Action: "replace",
+			Status: ChangeWouldReplace, SiloItem: j.contentID,
+			Reason: "Kometa overlay was removed; the clean Plex poster is pushed once",
+			Before: pathOnly(s.state.posterThumb(j.stateKey)), After: j.item.Thumb})
 		jobs = append(jobs, j)
 	}
 	return jobs
@@ -511,6 +669,8 @@ func (s *syncer) applyPosters(ctx context.Context, jobs []posterJob) error {
 				s.progress.add(1)
 				if err != nil {
 					s.addError("%s: %v", itemLabel(j.item), err)
+					s.record(Change{Media: itemLabel(j.item), Library: j.library, ArtworkType: "poster",
+						Status: ChangeError, Action: "skip", Limitation: err.Error(), SiloItem: j.contentID})
 					continue
 				}
 				s.mu.Lock()
@@ -600,7 +760,7 @@ func (s *syncer) unlabeledJobs(ctx context.Context, sec plexSection, labeled []p
 			forget(p.key)
 			continue
 		}
-		jobs = append(jobs, posterJob{item: p.it, contentID: m.MediaID, mediaType: mediaTypeFor(sec), tmdb: p.it.tmdbID(), stateKey: p.key, forget: true})
+		jobs = append(jobs, posterJob{item: p.it, contentID: m.MediaID, mediaType: mediaTypeFor(sec), tmdb: p.it.tmdbID(), library: sec.Title, stateKey: p.key, forget: true})
 	}
 	return jobs
 }
@@ -640,7 +800,16 @@ func (s *syncer) applyPoster(ctx context.Context, j posterJob) error {
 	if err != nil {
 		return err
 	}
-	return s.silo.UploadPoster(ctx, j.contentID, data)
+	_, err = s.silo.UploadPosterPath(ctx, j.contentID, data)
+	if err != nil {
+		return err
+	}
+	if s.cfg.Direction() == directionBoth && s.links != nil {
+		s.links.set(linkKeyFor(j.contentID, ArtPoster, 0), linkState{
+			Plex: pathOnly(j.stateVal), SiloUnknown: true,
+		})
+	}
+	return nil
 }
 
 func sectionID(sec plexSection) string {

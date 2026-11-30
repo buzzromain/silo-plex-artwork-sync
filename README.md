@@ -8,7 +8,7 @@ A Silo plugin that keeps Silo's artwork matching Plex:
 
 It pairs well with [Kometa](https://kometa.wiki): by default it copies the posters Kometa has overlaid, and Kometa's `run_end` webhook starts a sync after every Kometa run. Kometa is optional, though; turn off one setting and give the task a schedule, and it mirrors whatever posters you have in Plex.
 
-It never touches episode artwork, so title cards from AURA or any other tool are left alone. Season posters are only copied if you turn that on. Nothing is ever written to Plex.
+It never touches episode artwork, so title cards from AURA or any other tool are left alone. Season posters are only copied if you turn that on. Plex is read only by default; **Sync Silo → Plex** turns on the reverse direction, with a reviewed preview and explicit confirmation before the first write.
 
 *Formerly Kometa Poster Sync.*
 
@@ -88,7 +88,8 @@ Limits: a path that keeps its timestamp while its image changes would not be not
    - The artwork switches (see [Artwork types](#artwork-types)).
 4. Open the plugin's **Plex Artwork Sync** status page. Tick the Plex libraries to sync under **Libraries** and click Save (nothing ticked pauses syncing; libraries added to Plex later start unticked). Then click **Run check**. It tests Plex, the Overlay label (when that setting is on), and the Silo API key. (Silo's own "Check connection" button only works for metadata and marker plugins.)
 5. Choose what starts a sync: the Kometa webhook (next section), a schedule on the task (see [The scheduled task](#the-scheduled-task)), or both.
-6. Turn on **Dry run** for the first run if you want to see what it would change. The summary appears on the status page.
+6. Click **Preview changes** on the status page to see what a sync would do before applying it. For scheduled runs and Kometa webhooks, turn on the global **Dry run** switch so they simulate too. The results stay on the status page.
+7. Optional: turn on **Sync Silo → Plex** in the settings, run **Preview changes**, and confirm the scope on the status page. Real runs can then write into Plex.
 
 Upgrading from an earlier version: upload the new binary over the old one. Your settings, secrets, library choices and collections carry over. The new artwork types stay off until you turn them on, and posters already synced are not sent again: their records are kept as they were, and the new types are tracked separately.
 
@@ -159,6 +160,53 @@ The status page shows the current step (reading Plex, applying posters, syncing 
 
 If Silo re-keys a title during a sync (it does this when it matches a show better, e.g. `series-imdb-…` becomes `series-tvdb-…`), the plugin looks the title up again and retries. A title Silo no longer has counts under "Not in Silo" rather than as an error.
 
+## Preview and dry run
+
+The status page has two explicit actions:
+
+- **Preview changes** runs the same discovery, matching, duplicate-title and collection decisions as a real sync, with every write disabled. Its results are stored under their own `preview/` keys, apart from the sync state used for change detection.
+- **Run sync** applies the plan. With the global **Dry run** switch on, it takes the preview path instead, so scheduled runs and Kometa's webhook cannot write either.
+
+There is one planning implementation, used by both actions. When Dry run is on, a run does not upload or delete artwork, create, edit or delete collections, or write the records that decide what changed. A simulated transfer is never recorded as applied.
+
+The results list each change with its media, library, artwork type, direction (`Plex → Silo` or `Silo → Plex`), action, status and the reason it was chosen. Statuses are **Would upload**, **Would replace**, **Unchanged**, **Conflict detected**, **Missing source artwork**, **No matching item**, **Unsupported artwork type**, **Skipped** and **Error**. A title present in more than one Plex library shows the losing copies as conflicts, naming the winning library. The results can be filtered by direction, library, artwork type, status and conflicts, and are paginated.
+
+A preview is labelled **Dry run — No changes applied** until a real run replaces it. Every real run plans again from current Plex metadata before writing, so a preview is never applied after the fact: if artwork changed in Plex since the preview, the next run sends the current image. Images with a path that has no upload timestamp are downloaded and hashed before upload, so bytes that changed behind the same URL are also re-evaluated.
+
+The plugin reads artwork previews as actions and reasons rather than thumbnails: a side-by-side image preview would need both servers' current images, and the preview table stays readable without them.
+
+## Writing artwork to Plex
+
+Turn on **Sync Silo → Plex** to push the artwork Silo currently shows into the matching Plex items, matched by TMDB id. Posters, backdrops, clear logos and season posters are supported, each controlled by its existing switch. The plugin downloads the image from Silo and uploads its bytes to Plex, so Plex does not need to reach Silo and the Silo API key is never sent to a third-party host.
+
+The two direction switches are independent, and the status page shows the resulting mode next to **Preview changes**:
+
+| Sync Plex → Silo | Sync Silo → Plex | Mode |
+| --- | --- | --- |
+| on | off | Plex → Silo (default) |
+| off | on | Silo → Plex |
+| on | on | Bidirectional |
+| off | off | Nothing is synced |
+
+Plex locks artwork uploaded this way, exactly as an upload from Plex's own edit dialog does, so a later Plex metadata refresh does not replace it.
+
+With both directions on, the run is bidirectional: it compares both sides with the artwork recorded at the last successful sync and pushes the side that changed. When both sides changed, **Conflict policy** decides: `prefer_plex` (default) keeps the Plex image, `prefer_silo` writes the Silo image to Plex, and `skip` leaves both alone and reports a conflict.
+
+The first real write, and every change to the direction, libraries, artwork types or conflict policy, requires a fresh **Preview changes** of that exact scope. While the scope is unapproved, real runs leave Plex untouched and the status page shows **Plex writes are locked**. Confirm after reading the preview to unlock it.
+
+Silo collection artwork is not written to Plex; movie, series and season artwork only.
+
+## Safety and rollback
+
+Writing to Plex is the only destructive operation in the plugin, so it has several guards:
+
+- **Preview and approval.** Real Plex writes stay locked until a preview of the exact scope has been reviewed and confirmed. The approval is tied to the Plex server, direction, selected libraries, artwork types and conflict policy; changing any of them locks writes again. The global **Dry run** switch also stops every Plex write, including scheduled runs and webhooks.
+- **Undo log.** Before the first write to an item and artwork type, the plugin records which artwork Plex currently selects. If that record cannot be read, the write is skipped. The log is stored in the plugin's instance state, apart from the sync state, and survives restarts.
+- **Undo Plex writes.** The status page lists the recorded libraries. Restoring a library reselects Plex's previous artwork candidate for each item and type. If the candidate no longer exists, the plugin deletes the upload and Plex falls back to its own default. Restores show progress, can be cancelled, and keep any record that failed so it can be retried.
+- **Partial runs.** A cancelled or failed run keeps the writes and undo records already completed. The next run continues from the recorded state.
+
+Silo writes are not deleted when you stop syncing a type: turn its switch off, which leaves what is already in Silo. The Silo **Revert** section puts artwork back to Silo's default, not to an earlier hand-picked image.
+
 ## The scheduled task
 
 The plugin registers a **Plex Artwork Sync** task in Silo's scheduled tasks. That's the "Run now" button. Silo gives plugin tasks a run-at-startup trigger by default, which is cheap because only changed posters are sent.
@@ -179,6 +227,8 @@ For each item the plugin changed, it removes only the image lock (your other loc
 A movie in both Movies and Movies 4k is one Silo item, so reverting either library resets it. If you had hand-picked a poster in Silo before the plugin replaced it, revert gives you Silo's default, not that earlier pick.
 
 **Revert works per item, not per artwork type.** Silo keeps one image lock per item, shared by its poster, backdrop and logo, and its refresh re-picks all three; it has no way to reset just one. So reverting an item resets every type the plugin uploaded to it, together, and the plugin forgets them all. A synced season poster is reverted the same way on the season (Silo's refresh of a season resets its poster). There is no "revert only backdrops"; to stop syncing one type, turn its switch off, which leaves what's already in Silo.
+
+Revert only resets Silo. Artwork written to Plex by the reverse direction is left as Plex has it.
 
 ## Build from source
 
@@ -201,6 +251,9 @@ make test
 - Banners, disc art, clear art other than logos, and episode stills are not synced.
 - Silo reorders at most 200 titles in a collection at once. A larger collection keeps titles in the order they were first added.
 - Silo won't delete a collection that a Home or library page row still shows. The plugin reports that as an error until you remove it from the row.
+- A preview lists at most 10,000 changes. Larger libraries are still simulated; the list is truncated and the status page says so.
+- Silo collection artwork is not written to Plex. Only movie, series and season artwork is.
+- Writing logos or season posters to Plex reads the Silo item or series one at a time, so it is slower than posters and backdrops, which use the paged catalog listing.
 
 ## Troubleshooting
 

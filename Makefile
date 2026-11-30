@@ -1,4 +1,4 @@
-VERSION ?= 0.5.1
+VERSION ?= 0.6.0-rc1
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
 .PHONY: build test clean
